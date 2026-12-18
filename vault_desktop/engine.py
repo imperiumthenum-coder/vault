@@ -1,6 +1,6 @@
 """Cross-Platform Vault Engine (Windows, macOS, Linux): SHA-256 Dedup, 7-Pillar Organizer, FTS5 Search & USB-C Backup."""
 from __future__ import annotations
-import datetime as dt, hashlib, json, math, os, platform, re, shutil, sqlite3, string, time
+import contextlib, datetime as dt, hashlib, json, math, os, platform, re, shutil, sqlite3, string, time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -149,10 +149,18 @@ class VaultEngine:
             """)
             con.commit()
 
-    def _conn(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _conn(self):
         con = sqlite3.connect(str(self.db_path), timeout=15.0)
         con.row_factory = sqlite3.Row
-        return con
+        try:
+            yield con
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+        finally:
+            con.close()
 
     def _log(self, con: sqlite3.Connection, kind: str, detail: str) -> None:
         now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")

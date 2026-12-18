@@ -70,7 +70,7 @@ def open_chromeless_app_window(url: str) -> bool:
     return True
 
 def run_self_test() -> int:
-    with tempfile.TemporaryDirectory(prefix="vault_selftest_") as td:
+    with tempfile.TemporaryDirectory(prefix="vault_selftest_", ignore_cleanup_errors=True) as td:
         tp = Path(td)
         port = pick_free_port(18770)
         url = f"http://127.0.0.1:{port}"

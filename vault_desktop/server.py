@@ -1,17 +1,60 @@
 """Vault Desktop FastAPI Server (Localhost 127.0.0.1 Loopback Default)."""
 from __future__ import annotations
-import shutil, tempfile
+import os, platform, shutil, subprocess, tempfile, threading, time
 from pathlib import Path
-from typing import List, Optional
+from typing import Callable, Dict, List, Optional
 from fastapi import FastAPI, File, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
 from .engine import VaultEngine
 from .ui import render_vault_desktop_html
 
-def create_app(vault_root: Optional[str] = None) -> FastAPI:
+def native_pick_folder(prompt: str = "Select Folder") -> str:
+    sys_name = platform.system()
+    try:
+        if sys_name == "Darwin":
+            scr = f'POSIX path of (choose folder with prompt "{prompt}")'
+            r = subprocess.run(["osascript", "-e", scr], capture_output=True, text=True, timeout=120)
+            if r.returncode == 0:
+                return r.stdout.strip()
+        elif sys_name == "Windows":
+            ps = (
+                "Add-Type -AssemblyName System.Windows.Forms; "
+                "$f = New-Object System.Windows.Forms.FolderBrowserDialog; "
+                f"$f.Description = '{prompt}'; $f.ShowNewFolderButton = $true; "
+                "if ($f.ShowDialog() -eq 'OK') { Write-Output $f.SelectedPath }"
+            )
+            r = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", ps], capture_output=True, text=True, timeout=120)
+            if r.returncode == 0:
+                return r.stdout.strip()
+        else:
+            for cmd in (
+                ["zenity", "--file-selection", "--directory", f"--title={prompt}"],
+                ["kdialog", "--getexistingdirectory", str(Path.home())],
+            ):
+                if shutil.which(cmd[0]):
+                    r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+                    if r.returncode == 0:
+                        return r.stdout.strip()
+    except Exception:
+        pass
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        sel = filedialog.askdirectory(title=prompt)
+        root.destroy()
+        return sel or ""
+    except Exception:
+        return ""
+
+def create_app(vault_root: Optional[str] = None, on_shutdown: Optional[Callable[[], None]] = None) -> FastAPI:
     eng = VaultEngine(Path(vault_root) if vault_root else None)
     app = FastAPI(title="Vault Desktop", version="1.0.0", docs_url=None, redoc_url=None)
     app.state.engine = eng
+    app.state.clients: Dict[str, float] = {}
+    app.state.ever_connected = False
 
     @app.get("/", response_class=HTMLResponse)
     async def index():
@@ -24,6 +67,35 @@ def create_app(vault_root: Optional[str] = None) -> FastAPI:
     @app.get("/api/vault/overview")
     async def overview():
         return JSONResponse(eng.overview())
+
+    @app.post("/api/vault/pick-folder")
+    async def pick_folder(request: Request):
+        body = await request.json()
+        chosen = native_pick_folder(str(body.get("prompt") or "Select Folder"))
+        return JSONResponse({"ok": bool(chosen), "path": chosen})
+
+    @app.post("/api/vault/heartbeat")
+    async def heartbeat(cid: str = "default"):
+        app.state.clients[cid] = time.time()
+        app.state.ever_connected = True
+        return JSONResponse({"ok": True})
+
+    @app.post("/api/vault/client-close")
+    async def client_close(cid: str = "default"):
+        app.state.clients.pop(cid, None)
+        if on_shutdown and app.state.ever_connected and not app.state.clients:
+            def _delayed_check():
+                time.sleep(6.0)
+                if not app.state.clients and on_shutdown:
+                    on_shutdown()
+            threading.Thread(target=_delayed_check, daemon=True).start()
+        return JSONResponse({"ok": True})
+
+    @app.post("/api/vault/shutdown")
+    async def shutdown():
+        if on_shutdown:
+            threading.Thread(target=lambda: (time.sleep(0.25), on_shutdown()), daemon=True).start()
+        return JSONResponse({"ok": True, "shutting_down": True})
 
     @app.post("/api/vault/set-root")
     async def set_root(request: Request):

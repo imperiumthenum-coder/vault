@@ -1,7 +1,20 @@
 #!/usr/bin/env python3
 """Vault Desktop Standalone Launcher for Windows, macOS & Linux PC."""
 from __future__ import annotations
-import argparse, os, platform, shutil, socket, subprocess, threading, time, urllib.request, webbrowser
+import argparse, io, json, os, platform, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.request, webbrowser
+from pathlib import Path
+
+# Guard sys.stdout / sys.stderr when compiled as a windowless .exe / .app via PyInstaller
+if sys.stdout is None or sys.stderr is None:
+    try:
+        _log_fh = open(Path.home() / ".vault_desktop.log", "a", encoding="utf-8")
+    except Exception:
+        _log_fh = io.StringIO()
+    if sys.stdout is None:
+        sys.stdout = _log_fh
+    if sys.stderr is None:
+        sys.stderr = _log_fh
+
 import uvicorn
 from vault_desktop.server import create_app
 
@@ -14,7 +27,7 @@ def pick_free_port(preferred: int = 8770) -> int:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
 
-def wait_ready(url: str, timeout_s: float = 8.0) -> bool:
+def wait_ready(url: str, timeout_s: float = 10.0) -> bool:
     t0 = time.time()
     while time.time() - t0 < timeout_s:
         try:
@@ -56,24 +69,80 @@ def open_chromeless_app_window(url: str) -> bool:
     webbrowser.open(url)
     return True
 
+def run_self_test() -> int:
+    with tempfile.TemporaryDirectory(prefix="vault_selftest_") as td:
+        tp = Path(td)
+        port = pick_free_port(18770)
+        url = f"http://127.0.0.1:{port}"
+        srv_holder = []
+        app = create_app(str(tp / "VaultData"), on_shutdown=lambda: setattr(srv_holder[0], "should_exit", True) if srv_holder else None)
+        cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error", log_config=None)
+        srv = uvicorn.Server(cfg)
+        srv_holder.append(srv)
+        th = threading.Thread(target=srv.run, daemon=True)
+        th.start()
+        assert wait_ready(url, 10.0), "Server failed to become ready"
+
+        src = tp / "incoming"
+        src.mkdir()
+        (src / "invoice_2026.pdf").write_bytes(b"VAULT-SELFTEST-PDF-001")
+        (src / "invoice_2026_copy.pdf").write_bytes(b"VAULT-SELFTEST-PDF-001")
+        (src / "vacation.jpg").write_bytes(b"VAULT-SELFTEST-JPG-002")
+
+        req = urllib.request.Request(
+            url + "/api/vault/scan-folder",
+            data=json.dumps({"folder": str(src), "copy_into_vault": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        scan_res = json.loads(urllib.request.urlopen(req, timeout=5.0).read().decode("utf-8"))
+        assert scan_res["ok"] and scan_res["imported"] == 2 and scan_res["duplicates_skipped"] == 1, f"Bad scan: {scan_res}"
+
+        srch = json.loads(urllib.request.urlopen(url + "/api/vault/search?q=invoice_2026", timeout=5.0).read().decode("utf-8"))
+        assert len(srch["items"]) == 1 and srch["items"][0]["pillar"] == "Documents", f"Bad search: {srch}"
+
+        sreq = urllib.request.Request(
+            url + "/api/vault/export-snapshot",
+            data=json.dumps({"target_dir": str(tp / "usb_backup")}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        snap_res = json.loads(urllib.request.urlopen(sreq, timeout=5.0).read().decode("utf-8"))
+        assert snap_res["ok"] and snap_res["files_exported"] == 2, f"Bad snapshot: {snap_res}"
+
+        srv.should_exit = True
+        th.join(timeout=3.0)
+    print(f"[VAULT SELF-TEST PASS] {platform.system()} {platform.machine()} binary verified end-to-end.")
+    return 0
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Vault Desktop — Standalone Local File Organizer & SHA-256 Archive")
     ap.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     ap.add_argument("--port", type=int, default=0, help="Port (0 = auto-select free port)")
     ap.add_argument("--vault", default="", help="Custom Vault directory path (default: ~/Vault)")
     ap.add_argument("--headless", action="store_true", help="Run server without opening a desktop window")
+    ap.add_argument("--self-test", action="store_true", help="Run automated binary self-test and exit")
     args = ap.parse_args()
+
+    if args.self_test:
+        raise SystemExit(run_self_test())
 
     port = args.port or pick_free_port(8770)
     url = f"http://{args.host}:{port}"
-    app = create_app(args.vault or None)
+    srv_ref = []
+    app = create_app(
+        args.vault or None,
+        on_shutdown=(None if args.headless else (lambda: setattr(srv_ref[0], "should_exit", True) if srv_ref else None)),
+    )
+    cfg = uvicorn.Config(app, host=args.host, port=port, log_level="warning", log_config=None)
+    srv = uvicorn.Server(cfg)
+    srv_ref.append(srv)
 
     if args.headless:
         print(f"[Vault Desktop v1.0.0] Listening on {url}")
-        uvicorn.run(app, host=args.host, port=port, log_level="warning")
+        srv.run()
         return
 
-    srv = uvicorn.Server(uvicorn.Config(app, host=args.host, port=port, log_level="warning"))
     th = threading.Thread(target=srv.run, daemon=True)
     th.start()
     wait_ready(url)
@@ -87,10 +156,15 @@ def main() -> None:
     except Exception:
         pass
 
-    print(f"[Vault Desktop v1.0.0] Opened desktop window at {url} (Press Ctrl+C to quit)")
     open_chromeless_app_window(url)
     try:
-        while th.is_alive():
+        while th.is_alive() and not srv.should_exit:
+            if app.state.ever_connected and app.state.clients:
+                now = time.time()
+                app.state.clients = {k: ts for k, ts in app.state.clients.items() if now - ts < 180.0}
+                if not app.state.clients:
+                    srv.should_exit = True
+                    break
             time.sleep(0.5)
     except KeyboardInterrupt:
         srv.should_exit = True

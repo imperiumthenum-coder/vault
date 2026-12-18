@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vault-desktop"
+version = "1.0.0"
+description = "Standalone Local File Organizer, SHA-256 Deduplicator, FTS5 Search & Portable Backup App for Windows, macOS, and Linux."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+dependencies = ["fastapi>=0.110.0", "uvicorn>=0.29.0", "python-multipart>=0.0.9"]
+
+[project.scripts]
+vault-desktop = "vault_app:main"

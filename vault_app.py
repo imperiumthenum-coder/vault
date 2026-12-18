@@ -125,7 +125,15 @@ def main() -> None:
     args = ap.parse_args()
 
     if args.self_test:
-        raise SystemExit(run_self_test())
+        try:
+            rc = run_self_test()
+        except Exception as exc:
+            try:
+                (Path.home() / '.vault_selftest_err.log').write_text(str(exc), encoding='utf-8')
+            except Exception:
+                pass
+            os._exit(1)
+        os._exit(rc)
 
     port = args.port or pick_free_port(8770)
     url = f"http://{args.host}:{port}"

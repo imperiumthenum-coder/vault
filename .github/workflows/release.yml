@@ -26,6 +26,7 @@ jobs:
             asset_glob: dist/Vault-Linux-x64.tar.gz
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
